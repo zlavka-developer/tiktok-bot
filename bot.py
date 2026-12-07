@@ -1,4 +1,8 @@
-"""Telegram-бот: присылаешь ссылку на TikTok — получаешь видео без водяного знака."""
+"""Telegram-бот: присылаешь ссылку на TikTok или YouTube — получаешь видео.
+
+TikTok приходит без водяного знака, YouTube — в лучшем качестве, которое
+пролезает в лимит Telegram.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ import asyncio
 import html
 import logging
 import os
+import sys
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -29,16 +34,20 @@ from tiktok import (
     TikTokPost,
     extract_tiktok_url,
 )
+from youtube import (
+    YouTubeBlocked,
+    YouTubeDownloader,
+    extract_youtube_url,
+    youtube_opts_from_env,
+)
 
 log = logging.getLogger("tiktok-bot")
 
 START_TEXT = (
     "Привет! 👋\n\n"
-    "Пришли мне ссылку на видео из TikTok — я скачаю его "
-    "<b>без водяного знака</b> и пришлю сюда.\n\n"
-    "Подходят любые ссылки: <code>vm.tiktok.com/…</code>, "
-    "<code>vt.tiktok.com/…</code>, <code>tiktok.com/@user/video/…</code>.\n"
-    "Фото-карусели тоже работают."
+    "Пришли мне ссылку на видео — я скачаю его и пришлю сюда.\n\n"
+    "🎵 <b>TikTok</b> — без водяного знака, фото-карусели тоже работают.\n"
+    "▶️ <b>YouTube</b> — Shorts и обычные видео (до 50 МБ — это лимит Telegram)."
 )
 
 
@@ -88,16 +97,25 @@ async def _send_slideshow(message: Message, downloader: TikTokDownloader, post: 
             log.info("Не удалось отправить звук карусели: %s", e)
 
 
-async def _send_video(message: Message, data: bytes, author: str, duration: int | None) -> None:
+async def _send_video(
+    message: Message,
+    data: bytes,
+    caption: str | None,
+    duration: int | None,
+    width: int | None = None,
+    height: int | None = None,
+) -> None:
     await message.answer_video(
-        BufferedInputFile(data, filename="tiktok.mp4"),
-        caption=_caption(author),
+        BufferedInputFile(data, filename="video.mp4"),
+        caption=caption,
         duration=duration,
+        width=width,
+        height=height,
         supports_streaming=True,
     )
 
 
-async def _process(message: Message, url: str, downloader: TikTokDownloader) -> None:
+async def _process_tiktok(message: Message, url: str, downloader: TikTokDownloader) -> None:
     async with ChatActionSender.upload_video(bot=message.bot, chat_id=message.chat.id):
         post: TikTokPost | None = None
         try:
@@ -106,7 +124,7 @@ async def _process(message: Message, url: str, downloader: TikTokDownloader) -> 
                 await _send_slideshow(message, downloader, post)
                 return
             data = await downloader.download_video(post)
-            await _send_video(message, data, post.author, post.duration)
+            await _send_video(message, data, _caption(post.author), post.duration)
             return
         except FileTooLarge:
             raise
@@ -114,29 +132,67 @@ async def _process(message: Message, url: str, downloader: TikTokDownloader) -> 
             log.warning("tikwm не справился (%s), пробую yt-dlp", e)
 
         data, author = await downloader.download_with_ytdlp(url)
-        await _send_video(message, data, author or (post.author if post else ""), None)
+        await _send_video(message, data, _caption(author or (post.author if post else "")), None)
+
+
+def _youtube_caption(title: str, channel: str) -> str | None:
+    parts = [p for p in (title, channel and f"📺 {channel}") if p]
+    if not parts:
+        return None
+    text = "▶️ " + "\n".join(parts)
+    return text if len(text) <= 1000 else text[:999] + "…"
+
+
+async def _process_youtube(message: Message, url: str, youtube: YouTubeDownloader) -> None:
+    async with ChatActionSender.upload_video(bot=message.bot, chat_id=message.chat.id):
+        video = await youtube.download(url)
+        await _send_video(
+            message,
+            video.data,
+            _youtube_caption(video.title, video.channel),
+            video.duration,
+            video.width,
+            video.height,
+        )
 
 
 async def handle_message(
     message: Message,
     downloader: TikTokDownloader,
+    youtube: YouTubeDownloader,
     limiter: asyncio.Semaphore,
 ) -> None:
-    url = extract_tiktok_url(message.text or message.caption)
+    text = message.text or message.caption
+    tiktok_url = extract_tiktok_url(text)
+    youtube_url = None if tiktok_url else extract_youtube_url(text)
+    url = tiktok_url or youtube_url
     if not url:
         if message.chat.type == ChatType.PRIVATE:
-            await message.answer("Это не похоже на ссылку TikTok 🤔 Пришли ссылку на видео.")
+            await message.answer(
+                "Это не похоже на ссылку на видео 🤔 Пришли ссылку из TikTok или YouTube."
+            )
         return
 
-    status = await message.reply("⏳ Скачиваю видео без водяного знака…")
+    status = await message.reply(
+        "⏳ Скачиваю видео без водяного знака…" if tiktok_url else "⏳ Скачиваю видео с YouTube…"
+    )
     try:
         async with limiter:
-            await _process(message, url, downloader)
+            if tiktok_url:
+                await _process_tiktok(message, tiktok_url, downloader)
+            else:
+                await _process_youtube(message, youtube_url, youtube)
     except FileTooLarge as e:
-        text = "😔 Видео слишком большое, Telegram не даёт боту отправить такой файл."
+        reply = "😔 Видео слишком большое: Telegram не даёт боту отправлять файлы больше 50 МБ."
         if e.url:
-            text += f'\n\n<a href="{html.escape(e.url)}">Скачать без водяного знака по ссылке</a>'
-        await message.reply(text, parse_mode="HTML")
+            reply += f'\n\n<a href="{html.escape(e.url)}">Скачать без водяного знака по ссылке</a>'
+        await message.reply(reply, parse_mode="HTML")
+    except YouTubeBlocked:
+        log.warning("YouTube не пустил сервер (проверка на бота): %s", url)
+        await message.reply(
+            "😔 YouTube сейчас не пускает сервер бота: включил защиту от ботов. "
+            "Обычно это временно, попробуй ещё раз через несколько минут."
+        )
     except Exception:
         log.exception("Не удалось обработать %s", url)
         await message.reply(
@@ -150,13 +206,17 @@ async def handle_message(
             pass
 
 
-def build_dispatcher(downloader: TikTokDownloader, max_parallel: int = 4) -> Dispatcher:
+def build_dispatcher(
+    downloader: TikTokDownloader, youtube: YouTubeDownloader, max_parallel: int = 4
+) -> Dispatcher:
     router = Router()
     router.message.register(cmd_start, CommandStart())
     router.message.register(cmd_start, Command("help"))
     router.message.register(handle_message, F.text | F.caption)
 
-    dp = Dispatcher(downloader=downloader, limiter=asyncio.Semaphore(max_parallel))
+    dp = Dispatcher(
+        downloader=downloader, youtube=youtube, limiter=asyncio.Semaphore(max_parallel)
+    )
     dp.include_router(router)
     dp.shutdown.register(downloader.close)
     return dp
@@ -167,6 +227,7 @@ async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,  # иначе Railway помечает все строки лога как ошибки
     )
 
     token = os.getenv("BOT_TOKEN")
@@ -182,8 +243,10 @@ async def main() -> None:
     max_mb = int(os.getenv("MAX_FILE_MB", default_limit_mb))
 
     bot = Bot(token=token, session=session)
-    downloader = TikTokDownloader(max_file_size=max_mb * 1024 * 1024)
-    dp = build_dispatcher(downloader, int(os.getenv("MAX_PARALLEL_DOWNLOADS", "4")))
+    max_bytes = max_mb * 1024 * 1024
+    downloader = TikTokDownloader(max_file_size=max_bytes)
+    youtube = YouTubeDownloader(max_file_size=max_bytes, extra_opts=youtube_opts_from_env())
+    dp = build_dispatcher(downloader, youtube, int(os.getenv("MAX_PARALLEL_DOWNLOADS", "4")))
 
     me = await bot.get_me()
     log.info("Бот @%s запущен", me.username)

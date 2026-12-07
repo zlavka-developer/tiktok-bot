@@ -1,4 +1,5 @@
 aiogram>=3.20,<4
 aiohttp>=3.9
-yt-dlp>=2026.11.23
+# deno и yt-dlp-ejs нужны yt-dlp, чтобы качать с YouTube
+yt-dlp[default,deno]>=2026.11.23
 python-dotenv>=1.0

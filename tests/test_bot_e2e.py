@@ -13,6 +13,7 @@ from aiogram.types import Update
 import bot as bot_module
 import tiktok
 from tiktok import TikTokDownloader
+from youtube import YouTubeDownloader, YouTubeVideo
 
 TOKEN = "123456:TEST-token"
 VIDEO_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"x" * 5000
@@ -94,8 +95,10 @@ async def make_bot(world):
         session = AiohttpSession(api=TelegramAPIServer.from_base(world.base))
         bot = Bot(token=TOKEN, session=session)
         downloader = TikTokDownloader(max_file_size=max_file_size, tikwm_min_interval=0)
-        dp = bot_module.build_dispatcher(downloader)
+        yt = YouTubeDownloader(max_file_size=max_file_size)
+        dp = bot_module.build_dispatcher(downloader, yt)
         created.append((bot, downloader))
+        bot.yt = yt
         return bot, dp, downloader
 
     yield _make
@@ -218,3 +221,51 @@ async def test_non_link_and_start(world, make_bot):
     assert "без водяного знака" in texts[0]
     assert "не похоже на ссылку" in texts[1]
     assert world.tikwm_requests == []
+
+
+async def test_youtube_link(world, make_bot, monkeypatch):
+    bot, dp, _ = make_bot()
+    calls = []
+
+    async def fake_download(url):
+        calls.append(url)
+        return YouTubeVideo(b"YT-VIDEO", "Мой шортс", "Канал", 720, 1280, 15)
+
+    monkeypatch.setattr(bot.yt, "download", fake_download)
+    await dp.feed_update(bot, make_update("https://youtube.com/shorts/BZZk6qgpM8s?si=KvhlBonycpoxGLr-"))
+    assert calls == ["https://www.youtube.com/watch?v=BZZk6qgpM8s"]
+    assert world.tikwm_requests == []
+    assert world.methods() == ["sendMessage", "sendVideo", "deleteMessage"]
+    assert "YouTube" in world.call("sendMessage")["text"]
+    video = world.call("sendVideo")
+    assert video["video"] == b"YT-VIDEO"
+    assert video["caption"] == "▶️ Мой шортс\n📺 Канал"
+    assert (video["width"], video["height"], video["duration"]) == ("720", "1280", "15")
+
+
+async def test_youtube_too_large(world, make_bot, monkeypatch):
+    bot, dp, _ = make_bot()
+
+    async def too_big(url):
+        raise tiktok.FileTooLarge(None)
+
+    monkeypatch.setattr(bot.yt, "download", too_big)
+    await dp.feed_update(bot, make_update("https://youtu.be/BZZk6qgpM8s"))
+    replies = [f["text"] for m, f in world.tg_calls if m == "sendMessage"]
+    assert "слишком большое" in replies[-1]
+    assert "href" not in replies[-1]
+
+
+async def test_youtube_blocked_message(world, make_bot, monkeypatch):
+    from youtube import YouTubeBlocked
+
+    bot, dp, _ = make_bot()
+
+    async def blocked(url):
+        raise YouTubeBlocked("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(bot.yt, "download", blocked)
+    await dp.feed_update(bot, make_update("https://youtu.be/BZZk6qgpM8s"))
+    replies = [f["text"] for m, f in world.tg_calls if m == "sendMessage"]
+    assert "защиту от ботов" in replies[-1]
+    assert world.methods()[-1] == "deleteMessage"

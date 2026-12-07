@@ -31,7 +31,7 @@ USER_AGENT = (
 
 # vm.tiktok.com/xxx, vt.tiktok.com/xxx, www.tiktok.com/@user/video/123, m.tiktok.com/...
 TIKTOK_URL_RE = re.compile(
-    r"(?:https?://)?(?:[\w-]+\.)*tiktok\.com/[^\s<>\"']+",
+    r"(?<![\w.-])(?:https?://)?(?:[\w-]+\.)*tiktok\.com/[^\s<>\"']+",
     re.IGNORECASE,
 )
 
