@@ -194,6 +194,7 @@ class YouTubeDownloader:
             "outtmpl": os.path.join(tmp, "%(id)s.%(ext)s"),
             "quiet": True,
             "no_warnings": True,
+            "noprogress": True,  # иначе прогресс HLS-загрузки засыпает логи
             "noplaylist": True,
             "merge_output_format": "mp4",
             # moov-атом в начало файла, чтобы видео в Telegram сразу начинало играть
